@@ -1,0 +1,8 @@
+.env
+
+# local files
+# Python
+__pycache__/
+
+test/
+.vscode/
