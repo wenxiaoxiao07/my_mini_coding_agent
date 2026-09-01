@@ -163,6 +163,40 @@ def build_messages(workspace, user_message) -> list:
         {"role": "user", "content": user_message},
     ]
 
+def validate_messages(messages) -> list[str]:
+    """检查 messages 数组的配对完整性，返回违规列表（空列表 = 通过）。
+    这是模块4 压缩前的保险栓——压缩绝不能切散 tool 配对，靠它事后检查。
+    规则：
+    1) 每个 role:tool 的 tool_call_id 必须对应前面某条 assistant.tool_calls 里的 id
+    2) 每个 assistant.tool_calls 的 id 必须在它后面有 tool 消息回填（不能有孤儿 tool_call）
+    3) 同一个 call_id 只能回填一次
+    """
+    errors = []
+    seen_call_ids = set()      # 出现过（被 assistant 声明）的 tool_call id
+    answered_call_ids = set()  # 已被 tool 消息回填的 id
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        if role == "assistant":
+            for call in message.get("tool_calls") or []:
+                call_id = call.get("id")
+                if call_id:
+                    seen_call_ids.add(call_id)
+        elif role == "tool":
+            call_id = message.get("tool_call_id")
+            if not call_id:
+                errors.append(f"[{index}] tool message missing tool_call_id")
+                continue
+            if call_id not in seen_call_ids:
+                errors.append(f"[{index}] tool_call_id '{call_id}' does not match any earlier assistant tool_call")
+            elif call_id in answered_call_ids:
+                errors.append(f"[{index}] tool_call_id '{call_id}' answered twice")
+            else:
+                answered_call_ids.add(call_id)
+    # 2) 孤儿 tool_call：声明了但到数组末尾都没被回填
+    for call_id in sorted(seen_call_ids - answered_call_ids):
+        errors.append(f"assistant tool_call '{call_id}' has no matching tool response")
+    return errors
+
 # 占位：模块5 实现。当前会话记忆的蒸馏摘要(task/files/notes)，
 # 在 function calling 下作为 system 消息的一部分注入（而非单独文本段）。
 def memory_text() -> str:
@@ -174,6 +208,310 @@ def history_text() -> str:
     return ""
 
 
+############################################
+#### 3) Tool Calling Pipeline ##############
+############################################
+def build_tools(root:Path) -> dict:
+    """为某个工作区构建工具注册表。工具函数闭包捕获 root，路径安全由它保证。"""
+
+    def _list_files(args):
+        path = root / args.get('path','.')
+        if not path.is_dir():
+            raise ValueError("path is not a directory")
+        entries = [
+            item for item in sorted(path.iterdir(), key=lambda item: (item.is_file(), item.name.lower()))
+            if item.name not in IGNORED_PATH_NAMES
+        ]
+        lines = []
+        for entry in entries[:200]:
+            kind = "[D]" if entry.is_dir() else "[F]"
+            lines.append(f"{kind} {entry.relative_to(root)}")
+        return "\n".join(lines) or "(empty)"
+    
+    def _read_file(args):
+        path = root / args['path']
+        if not path.is_file():
+            raise ValueError("path is not a file")
+        start = int(args.get("start", 1))
+        end = int(args.get("end", 200))
+        if start < 1 or end < start:
+            raise ValueError("invalid line range")
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        body = "\n".join(f"{number:>4}: {line}" for number, line in enumerate(lines[start - 1:end], start=start))
+        return f"# {path.relative_to(root)}\n{body}"
+
+    def _write_file(args):
+        path = root / args['path']
+        content = str(args['content'])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return f"wrote {path.relative_to(root)} ({len(content)} chars)"
+
+    def _patch_file(args):
+        path = root / args['path']
+        if not path.is_file():
+            raise ValueError("path is not a file")
+        old_text = str(args.get("old_text", ""))
+        if not old_text:
+            raise ValueError("old_text must not be empty")
+        if "new_text" not in args:
+            raise ValueError("missing new_text")
+        text = path.read_text(encoding="utf-8")
+        count = text.count(old_text)
+        if count != 1:
+            raise ValueError(f"old_text must occur exactly once, found {count}")
+        path.write_text(text.replace(old_text, str(args["new_text"]), 1), encoding="utf-8")
+        return f"patched {path.relative_to(root)}"
+
+    def _run_shell(args):
+        command = str(args.get("command", "")).strip()
+        if not command:
+            raise ValueError("command must not be empty")
+        timeout = int(args.get("timeout", 20))
+        if timeout < 1 or timeout > 120:
+            raise ValueError("timeout must be in [1, 120]")
+        result = subprocess.run(
+            command,
+            cwd=root,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return "\n".join(
+            [
+                f"exit_code: {result.returncode}",
+                "stdout:",
+                result.stdout.strip() or "(empty)",
+                "stderr:",
+                result.stderr.strip() or "(empty)",
+            ]
+        )
+    return {
+        "list_files": {
+            "description": "List files in the workspace.",
+            "parameters": {"path": "str='.'"},
+            "risky": False, 
+            "run": _list_files},
+        "read_file":  {
+            "description": "Read a UTF-8 file by line range.",
+            "parameters": {"path": "str", "start": "int=1", "end": "int=200"},
+            "risky": False, 
+            "run": _read_file},
+        "write_file": {
+            "description": "Write a text file.",
+            "parameters": {"path": "str", "content": "str"},
+            "risky": True,  
+            "run": _write_file},
+        "patch_file": {
+            "description": "Replace one exact text block in a file.",
+            "parameters": {"path": "str", "old_text": "str", "new_text": "str"},
+            "risky": True,  
+            "run": _patch_file},
+        "run_shell":  {
+            "description": "Run a shell command in the repo root.", 
+            "parameters": {"command": "str", "timeout": "int=20"},
+            "risky": True,  
+            "run": _run_shell},
+    }
+
+def _human_to_json_schema(params: dict) -> dict:
+    """人话签名 → JSON Schema（API tools= 参数用）。
+    签名格式: {"path": "str='.'"}  →  "str" 或 "int"，'=' 后是默认值（可选参数）。"""
+    properties = {}
+    required = []
+    for key, sig in params.items():
+        sig = str(sig)
+        if "=" in sig:
+            ptype, default = sig.split("=", 1)
+            ptype = ptype.strip()
+            default = default.strip().strip("'\"")
+        else:
+            ptype = sig.strip()
+            required.append(key)
+            default = None
+        properties[key] = {
+            "type": "string" if ptype == "str" else "integer",
+            "description": key,
+            **({"default": default} if default is not None else {}),
+        }
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+def to_api_tools(registry) -> list:
+    """注册表 → API tools= 参数。[{"type":"function","function":{...}}]"""
+
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": spec["description"],
+                "parameters": _human_to_json_schema(spec["parameters"]),
+            }
+        }
+        for name, spec in registry.items()
+    ]
+
+def _safe_path(root, value) -> Path:
+    """把 path 参数解析成 root 内的绝对路径；越界抛 ValueError（路径穿越防护）。"""
+    p = Path(str(value)).expanduser()
+    if not p.is_absolute():
+        p = root / p
+    p = p.resolve()
+    if p != root and root not in p.parents:
+        raise ValueError(f"path outside workspace: {value}")
+    return p
+
+def validate_tool(name, args, spec, root) -> str | None:
+    """契约检查：返回错误信息字符串，或 None（通过）。由 spec 驱动，不按工具名硬编码。
+    1) 必填字段检查（人话签名里没有 '=' 的是必填）
+    2) path 参数路径穿越防护（必须在 root 内）"""
+    args = args or {}
+    # 1. 必填字段：签名 "str"（无 '='）→ 必填；"str='.'"（有 '='）→ 可选
+    for key, sig in spec["parameters"].items():
+        if "=" not in str(sig) and key not in args:
+            return f"missing required argument '{key}' for {name}"
+    # 2. 路径安全：所有名为 path 的参数都要检查
+    if root is not None and "path" in args:
+        try:
+            _safe_path(root, args["path"])
+        except ValueError as exc:
+            return str(exc)
+    return None
+
+def to_tool_message(call_id, result) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": result}
+
+def run_tool(name, args, registry, root=None, recent_calls=None, approve=None) -> str:
+    """工具管线：unknown? → validate → repeated? → approve → run → clip → str
+    错误以字符串返回，不抛异常——错误是反馈，模型下一轮能看到并纠正。"""
+    args = args or {}
+    # 1、工具存在？
+    if name not in registry:
+        return f"error: unknown tool '{name}'. Available: {', '.join(sorted(registry))}"
+    spec = registry[name]
+
+    # 2、参数契约（必填 + 路径安全）
+    validation = validate_tool(name, args, spec, root)
+    if validation:
+        return f"error: {validation}"
+
+    # 3、防重复
+    if recent_calls and (name, args) in recent_calls:
+        return f"error: repeated call to {name} with identical arguments was already made. Choose a different action."
+
+    # 4、授权（risky 工具走 approve；approve=None 表示隔离阶段不设闸）
+    if approve is not None and not approve(name, args):
+        return f"error: approval denied for {name}"
+
+    # 5、执行 + 6、clip
+    try:
+        return clip(spec["run"](args))
+    except Exception as exc:
+        return f"error: tool {name} failed: {type(exc).__name__}: {exc}"
+
+############################################
+#### 5) Memory Persistence #################
+############################################
+# 数据契约（本模块核心，务必钉死）：
+#   session = {
+#     "id": str,                    # uuid 短串
+#     "created_at": str,            # now() ISO 时间
+#     "workspace_root": str,        # 工作区根
+#     "messages": [                 # DeepSeek 格式消息数组（模块2/3的产物）
+#       {"role": ...}, ...
+#     ],
+#     "memory": {                   # 从 messages 蒸馏的轻量摘要
+#       "task": str,                # 首个 user 消息（只设一次）
+#       "files": [str],             # 碰过的文件路径，保留最近 8 个
+#       "notes": [str],             # 工具结果一句话摘要，保留最近 5 条
+#     },
+#   }
+
+class SessionStore:
+    """持久化层：一个目录，一个 session 一个 JSON 文件，全量覆盖写，按 mtime 找最新。
+    简单到极致：不需要数据库，不需要增量。"""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def save(self, session: dict) -> None:
+        """把传入的 session 全量覆盖写进 <root>/<id>.json。
+        关键：不要在这里新建 session！你收到的 session 就是要存的 session。"""
+        path = self.root / f"{session['id']}.json"
+        with open(path, "w", encoding="utf-8") as f:   # "w"=覆盖写；ensure_ascii=False 保中文
+            json.dump(session, f, ensure_ascii=False, indent=2)
+
+    def load(self, session_id: str) -> dict:
+        """按 id 读回 session dict。
+        不需要 try/except：文件不存在时 open() 自己会抛 FileNotFoundError，直接让它冒泡。"""
+        path = self.root / f"{session_id}.json"
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def list_sessions(self) -> list:
+        """按 mtime 倒序列出所有 session id（去掉 .json 后缀）。
+        p.stem 就是文件名去后缀；mtime 排序用每个文件的 stat().st_mtime。"""
+        return sorted(
+            (p.stem for p in self.root.glob("*.json")),
+            key=lambda sid: (self.root / f"{sid}.json").stat().st_mtime,
+            reverse=True,
+        )
+
+    def latest(self) -> dict | None:
+        """mtime 最新的 session；目录为空返回 None。复用 list_sessions 取第一个。"""
+        sessions = self.list_sessions()
+        if not sessions:
+            return None
+        return self.load(sessions[0])
+
+
+def new_session(workspace_root: str) -> dict:
+    """新建 session 结构。id 用 uuid4 的 hex 前 12 位，created_at 用 now()。
+    这是唯一的"造新会话"的地方；save 永远不干这事。"""
+    return {
+        "id": uuid.uuid4().hex[:12],
+        "created_at": now(),
+        "workspace_root": workspace_root,
+        "messages": [],
+        "memory": {"task": "", "files": [], "notes": []},
+    }
+
+
+def record(session: dict, store: SessionStore, message: dict) -> None:
+    """每次 append 消息后立即 save——崩溃可恢复的关键。
+    两步：消息进内存 → 立刻全量落盘。别攒批，别延迟。"""
+    session["messages"].append(message)
+    store.save(session)
+
+
+def remember(bucket: list, item: str, max_len: int) -> None:
+    """LRU 记忆：已在列表则先移除（去重），追加到末尾，超长从头部截断。
+    bucket=['a','b']，remember(bucket,'a',8) → ['b','a']（a 移到最新）。"""
+    if item in bucket:
+        bucket.remove(item)          # 1) 去重：旧的先拿走
+    bucket.append(item)              # 2) 追加到末尾 = 最新
+    if len(bucket) > max_len:
+        del bucket[: len(bucket) - max_len]   # 3) 超长从头部删（最旧的下岗）
+
+
+def note_tool(session: dict, name: str, args: dict, result: str) -> None:
+    """从工具调用提炼两条记忆（memory 只存摘要，原文留在 messages 里）：
+    1) files：path 类工具(read_file/write_file/patch_file/list_files) 碰过的文件，
+       remember(..., max_len=8)
+    2) notes：结果一句话摘要 clip(result, 220)，remember(..., max_len=5)
+    调用方(MiniAgent)在 run_tool 返回后调用。"""
+    if name in ("read_file", "write_file", "patch_file", "list_files"):
+        path = str(args.get("path", ""))
+        if path:
+            remember(session["memory"]["files"], path, 8)
+    remember(session["memory"]["notes"], clip(result, 220), 5)
 
 class MiniAgent:
     def __init__(
@@ -190,5 +528,3 @@ class MiniAgent:
         self.max_new_tokens = max_new_tokens
         self.depth = depth
         self.max_depth = max_depth
-
-    
