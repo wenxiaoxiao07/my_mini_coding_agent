@@ -197,15 +197,24 @@ def validate_messages(messages) -> list[str]:
         errors.append(f"assistant tool_call '{call_id}' has no matching tool response")
     return errors
 
-# 占位：模块5 实现。当前会话记忆的蒸馏摘要(task/files/notes)，
-# 在 function calling 下作为 system 消息的一部分注入（而非单独文本段）。
-def memory_text() -> str:
-    return ""
+def memory_text(session: dict) -> str:
+    """把 session 的 memory 蒸馏摘要渲染成文本，注入 system 消息。
+    输入: session["memory"] = {task, files[], notes[]}
+    输出: 一段结构化文本（task=会话核心任务，files=碰过的文件，notes=最近工具结果摘要）
+    这是模块5"蒸馏"动作的消费端——蒸馏了就要给模型看，否则白蒸馏。"""
+    memory = session.get("memory", {})
+    lines = ["## Working Memory"]
+    task = memory.get("task", "")
+    if task:
+        lines.append(f"- task: {task}")
+    files = memory.get("files", [])
+    if files:
+        lines.append(f"- files: {', '.join(files)}")
+    notes = memory.get("notes", [])
+    for note in notes:
+        lines.append(f"- note: {note}")
+    return "\n".join(lines)
 
-# 占位：模块4 实现。function calling 下"历史"就是 messages 数组本身，
-# 这里只在数组过长需要压缩时，把旧消息蒸馏成摘要文本塞回 system 段。
-def history_text() -> str:
-    return ""
 
 
 ############################################
@@ -698,9 +707,13 @@ class MiniAgent:
         attempts = 0
         while tool_steps < self.max_steps and attempts < self.max_attempts:
             attempts += 1
-            # 拼 messages：system 前缀 + 本 session 全部历史（含配对）
+            # 拼 messages：system 前缀（含 memory 摘要）+ 本 session 全部历史（含配对）
+            system_content = build_prefix_prompt(self.workspace)
+            memory_summary = memory_text(self.session)
+            if memory_summary:
+                system_content += "\n\n" + memory_summary
             messages = [
-                {"role": "system", "content": build_prefix_prompt(self.workspace)},
+                {"role": "system", "content": system_content},
             ] + self.session["messages"]
 
             response = self.model_client.complete(messages, to_api_tools(self.tools))
