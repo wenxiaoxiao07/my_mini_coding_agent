@@ -513,18 +513,260 @@ def note_tool(session: dict, name: str, args: dict, result: str) -> None:
             remember(session["memory"]["files"], path, 8)
     remember(session["memory"]["notes"], clip(result, 220), 5)
 
+############################################
+#### 4) Context Compression ################
+############################################
+# 数据流总览（本模块核心）：
+#
+#   完整 messages（来自 session["messages"]，可能几十轮，会膨胀）
+#        │
+#        ▼
+#   _round_boundaries(messages) ──► 找到所有"轮结束"的安全切点索引
+#        │   切点 = 一条 assistant 且没有 tool_calls 的消息
+#        │   （此时它之前的所有 tool 配对必然已完成 → 在这里切不会断配对）
+#        ▼
+#   compress_messages(messages, recent_rounds, max_chars, summarize)
+#        │   ① 定保留起点：最近 recent_rounds 轮的起点
+#        │   ② 起点之前 = "旧轮区"（切块 → 逐块摘要）
+#        │   ③ 起点之后 = "新轮区"（原文完整保留）
+#        │   ④ 摘要拼成一条 user 消息放最前 + 新轮原文 → 输出
+#        ▼
+#   压缩后的 messages（[摘要user, ...新轮原文]）→ 直接发给 API
+#        │
+#        ▼
+#   validate_messages(压缩结果) ──► 保险栓：压缩绝不能切散 tool 配对
+
+def _round_boundaries(messages) -> list[int]:
+    """返回所有安全切点索引：messages[i] 是 assistant 且没有 tool_calls。
+    为什么这是安全切点：assistant 不带 tool_calls 说明这一轮的工具调用
+    已经全部回填完毕（没有悬挂配对），从这里切不会违反配对铁律。"""
+    return [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "assistant" and not m.get("tool_calls")
+    ]
+
+def _message_len(messages) -> int:
+    """估算 messages 数组的字符总量（用于预算判断，token 近似）。"""
+    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+
+def _default_summarize(block: list) -> str:
+    """降级摘要：没有真实 LLM 时的兜底——把整块内容 clip 成一段。
+    整合阶段会换成真实 DeepSeek 调用（注入 summarize 参数）。"""
+    return f"[summary] {clip(json.dumps(block, ensure_ascii=False), 800)}"
+
+def compress_messages(
+    messages: list,
+    recent_rounds: int = 3,
+    max_chars: int = MAX_HISTORY,
+    summarize=None,
+) -> list:
+    """压缩 messages：旧轮 → 摘要，最近 N 轮原文保留。
+    输入: 完整 messages（list[dict]，DeepSeek 格式）
+    输出: 压缩后的 messages（list[dict]），validate_messages 必须通过
+    summarize: callable(list[dict]) -> str，把一块旧轮消息变成摘要文本；
+              None 时用 _default_summarize 降级。"""
+
+    # 1、预算判断：没超预算就不动（压缩有 LLM 成本，能省则省）
+    if _message_len(messages) <= max_chars:
+        return messages
+
+    # 2、找轮边界
+    boundaries = _round_boundaries(messages)
+    if not boundaries:
+        return messages  # 连一个完整轮都没有，无从压缩
+
+    # 3、定保留起点：★ 之前留给你填的关键行，现已修正 ★
+    #    目标：保留最近 recent_rounds 轮**完整**原文。
+    #    关键洞察：boundaries[-recent_rounds] 是倒数第 N 轮的"结束"位置，
+    #    从那里切只保住 N-1 轮完整 + 1 个回答。要保住 N 轮完整，
+    #    必须从倒数第 N 轮的"开始"切 = 它前一轮的结束位置 + 1
+    #    （前一轮结束的 assistant 之后，正是新一轮的 user，天然轮起点）。
+    #    轮数不够 recent_rounds 时，干脆全部保留（keep_start=0，压缩退化为无操作）。
+    if len(boundaries) > recent_rounds:
+        keep_start = boundaries[-recent_rounds - 1] + 1
+    else:
+        keep_start = 0
+    kept = messages[keep_start:]
+    old = messages[:keep_start]
+
+    # 4、旧轮区切块：按轮边界把 old 切成若干"完整轮"块
+    old_boundaries = [b for b in boundaries if b < keep_start]
+    blocks = []
+    for start, end in zip([0] + old_boundaries, old_boundaries + [keep_start]):
+        block = old[start:end]
+        if block:
+            blocks.append(block)
+
+    # 5、逐块摘要（真实场景这里是 LLM 调用；隔离阶段用降级版）
+    summarizer = summarize or _default_summarize
+    summaries = [summarizer(block) for block in blocks]
+
+    # 6、摘要合成一条 user 消息，放最前（不带 tool_calls，不会破坏配对）
+    summary_text = "\n\n".join(f"- {s}" for s in summaries)
+    result = [
+        {"role": "user", "content": f"[previous conversation summary]\n{summary_text}"},
+    ] + kept
+
+    # 7、保险栓：压缩后配对必须完整，断了直接报错（绝不给 API 发坏消息）
+    errors = validate_messages(result)
+    if errors:
+        raise RuntimeError(f"compress_messages broke tool pairing: {errors}")
+    return result
+
+class FakeModelClient:
+    """模拟 DeepSeek API（隔离测试用，不真联网）。
+    输入: outputs 队列，每个元素是一个 dict = 一次 complete() 的返回。
+    返回: {content: 文本} 或 {content: None, tool_calls: [...]}，与 OpenAI/DeepSeek 兼容。"""
+
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+
+    def complete(self, messages, tools=None):
+        """签名与真实 client 一致（messages + tools）。
+        真实 API 由 OpenAI SDK 调用；这里直接从队列弹出预排的响应。"""
+        if not self.outputs:
+            raise RuntimeError("fake model ran out of outputs")
+        return self.outputs.pop(0)
+
+
 class MiniAgent:
+    """function calling 版迷你编码 agent（综合模块1-5）"""
+
     def __init__(
         self,
         model_client,
         workspace,
+        session_store=None,
+        approval_policy="auto",      # auto=自动放行 / never=全拒
+        read_only=False,             # True=子代理只读
+        max_steps=6,                 # 有效工具步数上限
+        max_attempts=18,             # 总调用上限（含 retry，防摆烂）
         max_new_tokens=512,
-        depth=0,
-        max_depth=1,
+        depth=0,                     # 当前委派深度（内存态，模块6优化点：应持久化）
+        max_depth=1,                 # 允许的最大委派深度
     ):
         self.model_client = model_client
         self.workspace = workspace
         self.root = Path(workspace.repo_root)
+        self.session_store = session_store
+        self.approval_policy = approval_policy
+        self.read_only = read_only
+        self.max_steps = max_steps
+        self.max_attempts = max_attempts
         self.max_new_tokens = max_new_tokens
         self.depth = depth
         self.max_depth = max_depth
+
+        # 新建独立 session（模块5）——每个 agent 实例（含子代理）都有自己的一份
+        self.session = new_session(str(self.root))
+        # 工具注册表（模块3）
+        self.tools = build_tools(self.root)
+        # delegate 工具：只在还有委派余量时注册（depth < max_depth）——
+        # "让可用的可见、不可用的不可见"：子 agent 物理上看不到 delegate，无法派孙。
+        # 这是防无限递归的第一道闸（运行时检查是第二道）。
+        if self.depth < self.max_depth:
+            self.tools["delegate"] = {
+                "description": "Ask a bounded read-only child agent to investigate a subtask.",
+                "parameters": {"task": "str", "max_steps": "int=3"},
+                "risky": False,
+                "run": self.tool_delegate,
+            }
+        self.recent_calls = []   # 模块3防重复：本次 ask 内已调过的 (name, args)
+
+    # ---------- 授权（模块3管线的 approve 回调） ----------
+    def approve(self, name, args) -> bool:
+        """授权策略。read_only 子代理：一切写/跑命令操作被拒；其余按 policy。"""
+        spec = self.tools.get(name)
+        risky = spec.get("risky", True) if spec else True
+        if not risky:
+            return True                              # 读类工具永远放行
+        if self.read_only:
+            return False                             # 子代理只读：危险操作全拒
+        if self.approval_policy == "never":
+            return False
+        return True                                  # auto：自动放行
+
+    # ---------- 主循环（function calling 心脏） ----------
+    def ask(self, user_message) -> str:
+        """一轮用户请求的主循环。
+        数据流: record(user) → 循环{ complete → 有tool_calls则逐个run_tool+record → 无则返回 }"""
+        if not self.session["memory"]["task"]:
+            self.session["memory"]["task"] = clip(user_message, 300)
+        record(self.session, self.session_store, {"role": "user", "content": user_message})
+
+        tool_steps = 0
+        attempts = 0
+        while tool_steps < self.max_steps and attempts < self.max_attempts:
+            attempts += 1
+            # 拼 messages：system 前缀 + 本 session 全部历史（含配对）
+            messages = [
+                {"role": "system", "content": build_prefix_prompt(self.workspace)},
+            ] + self.session["messages"]
+
+            response = self.model_client.complete(messages, to_api_tools(self.tools))
+            if response is None:
+                return "error: model returned empty response"
+
+            if not response.get("tool_calls"):
+                # ① 无工具调用 = 最终答复
+                content = response.get("content") or ""
+                record(self.session, self.session_store, {"role": "assistant", "content": content})
+                return content
+
+            # ② 有工具调用：先 record assistant 消息（带 tool_calls），再逐个执行
+            record(self.session, self.session_store, {
+                "role": "assistant",
+                "content": response.get("content"),
+                "tool_calls": response["tool_calls"],
+            })
+            for call in response["tool_calls"]:
+                tool_steps += 1
+                name = call["function"]["name"]
+                try:
+                    args = json.loads(call["function"]["arguments"] or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                result = run_tool(name, args, self.tools, root=self.root,
+                                  recent_calls=self.recent_calls, approve=self.approve)
+                self.recent_calls.append((name, args))     # 防重复记录
+                note_tool(self.session, name, args, result)  # 模块5蒸馏
+                record(self.session, self.session_store,
+                       to_tool_message(call["id"], result))  # 配对回填
+
+        return f"error: max steps ({self.max_steps}) or attempts ({self.max_attempts}) reached"
+
+    # ---------- 子代理（模块6核心） ----------
+    def tool_delegate(self, args) -> str:
+        """递归构造一个权限更小、有界的子 agent 去干子任务。
+        有界性四道闸: ① depth 运行时检查  ② approval=never + read_only
+                      ③ max_steps 更小   ④ 子因 depth 满注册不到 delegate，不能派孙"""
+        if self.depth >= self.max_depth:
+            raise ValueError("delegate depth exceeded")
+        task = str(args.get("task", "")).strip()
+        if not task:
+            raise ValueError("task must not be empty")
+
+        child = MiniAgent(
+            model_client=self.model_client,       # 共享 model client（省连接）
+            workspace=self.workspace,             # 共享工作区
+            session_store=self.session_store,     # 共享存储
+            approval_policy="never",              # ① 无权限
+            read_only=True,                       # ① 双保险
+            max_steps=int(args.get("max_steps", 3)),  # ③ 更小步数
+            max_new_tokens=self.max_new_tokens,
+            depth=self.depth + 1,                 # ④ 深度+1
+            max_depth=self.max_depth,
+        )
+        # 独立 session 已被 __init__ 创建；给孩子一点父的上下文摘要
+        child.session["memory"]["task"] = task
+        child.session["memory"]["notes"] = [clip(str(self.session["messages"]), 300)]
+
+        result = child.ask(task)      # 同步阻塞：父等孩子跑完
+        return "delegate_result:\n" + result
+
+    @classmethod
+    def from_session(cls, model_client, workspace, session_store, session_id, **kwargs):
+        """从存档恢复 agent（模块5持久化的意义）。注意 depth 会重置为 0（模块6优化点）。"""
+        agent = cls(model_client, workspace, session_store, **kwargs)
+        agent.session = session_store.load(session_id)
+        return agent
