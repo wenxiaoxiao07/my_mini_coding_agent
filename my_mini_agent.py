@@ -28,6 +28,29 @@ IGNORED_PATH_NAMES = {".git", ".mini-coding-agent", "__pycache__", ".pytest_cach
 def now():
     return datetime.now(timezone.utc).isoformat()
 
+def load_env_file(env_path: Path) -> None:
+    """把 .env 文件读进 os.environ（setdefault：不覆盖已存在的环境变量）。
+    健壮性：容忍值两侧空白、单引号/双引号包裹、UTF-8 BOM（Windows 记事本/Set-Content 会写）。
+    典型坑：DEEPSEEK_API_KEY='sk-xxx' 带引号会被原样传给 API → 401；
+    BOM 会让首行 key 名变成 '\\ufeffDEEPSEEK_API_KEY' 而匹配不上 → key 读不到。
+    这里统一剥引号 + 剥 BOM 再写入，避免这类手滑。"""
+    import os
+    if not env_path.exists():
+        return
+    text = env_path.read_text(encoding="utf-8-sig")   # utf-8-sig 自动剥 BOM
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        # 剥掉成对的引号（'xxx' 或 "xxx"）
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
 # support helper for component 4
 def clip(text, limit=MAX_TOOL_OUTPUT):
     text = str(text)
@@ -68,6 +91,8 @@ class WorkspaceContext:
                     ['git',*args],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",          # 中文文件名/提交信息在 GBK 下会崩
+                    errors="replace",
                     check=True,
                     timeout=5
                 )   # type:ignore
@@ -127,6 +152,7 @@ def build_prefix_prompt(workspace) -> str:
         "- Use tools instead of guessing about the workspace.",
         "- Never invent tool results.",
         "- Keep answers concise and concrete.",
+        "- If you can answer the user's question directly from what you already know, answer it — do not call tools unnecessarily.",
         "- If the user asks you to create or update a specific file and the path is clear, use write_file or patch_file instead of repeatedly listing files.",
         "- Before writing tests for existing code, read the implementation first.",
         "- When writing tests, match the current implementation unless the user explicitly asked you to change the code.",
@@ -285,6 +311,8 @@ def build_tools(root:Path) -> dict:
             shell=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",          # Windows 默认 GBK，输出含中文/二进制会崩；强制 UTF-8
+            errors="replace",          # 解码失败用替换符兜底，不抛异常
             timeout=timeout,
         )
         return "\n".join(
@@ -636,6 +664,67 @@ class FakeModelClient:
         if not self.outputs:
             raise RuntimeError("fake model ran out of outputs")
         return self.outputs.pop(0)
+
+
+class DeepSeekModelClient:
+    """真实 DeepSeek API 客户端（function calling）。
+    complete(messages, tools) 返回与 FakeModelClient 同构的 dict：
+      {content: str|None}
+      {content: None, tool_calls: [{id, type, function:{name, arguments}}]}
+    MiniAgent.ask() 因此零改动即可从 Fake 切到真实 API。
+    注意：openai 在 __init__ 里延迟导入——隔离测试环境没装 openai 也能 import 本模块。"""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "deepseek-chat",
+        base_url: str = "https://api.deepseek.com",
+        max_new_tokens: int = 2048,
+    ):
+        import os
+
+        from openai import OpenAI  # 延迟导入：只有真接 API 才需要 openai
+
+        self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY")
+        if not self.api_key:
+            raise ValueError(
+                "DEEPSEEK_API_KEY 未设置：传入 api_key 参数，或设置环境变量 / .env 文件"
+            )
+        self.model = model
+        self.max_new_tokens = max_new_tokens
+        self._client = OpenAI(api_key=self.api_key, base_url=base_url)
+
+    def complete(self, messages, tools=None) -> dict | None:
+        """调 DeepSeek chat.completions，把 SDK 响应转成同构 dict。
+        API 失败返回 None（ask() 会兜底为 error 消息），不抛异常打断主循环。"""
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": self.max_new_tokens,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+        try:
+            response = self._client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            print(f"[DeepSeekModelClient] API 调用失败: {type(exc).__name__}: {exc}")
+            return None
+        msg = response.choices[0].message
+        result = {"content": msg.content}
+        if msg.tool_calls:
+            result["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,  # JSON 字符串，ask 里 json.loads
+                    },
+                }
+                for call in msg.tool_calls
+            ]
+        return result
 
 
 class MiniAgent:

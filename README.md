@@ -163,21 +163,25 @@ tool_delegate(args):  # 四道有界闸
 
 ```
 my_mini_agent/
-├── my_mini_agent.py        # 主实现（单文件：六模块 + MiniAgent 整合）
-├── test/                   # 每个模块一个独立验证脚本
+├── my_mini_agent.py        # 主实现（单文件：六模块 + MiniAgent + 双 model client）
+├── test/                   # 每个模块一个独立验证脚本（离线，FakeModelClient）
 │   ├── test_workspace.py   # 模块 1：git/非 git 目录 + 快照
 │   ├── test_messages.py    # 模块 2：四种角色构造 + 配对校验 5 用例
 │   ├── test_tools.py       # 模块 3：管线 8 项（未知工具/路径穿越/重复/拒绝）
 │   ├── test_context.py     # 模块 4：轮边界 + 压缩后配对完整
 │   ├── test_memory.py      # 模块 5：落盘/恢复/LRU/蒸馏 7 项
 │   └── test_subagent.py    # 模块 6：委派/只读/depth防递归/resume
+├── examples/
+│   └── run_real.py         # 接真实 DeepSeek API 的交互式运行脚本
 ├── diagrams/               # 结构图（archify）
-├── .env                    # DEEPSEEK_API_KEY=...（不入库）
+├── .env                    # DEEPSEEK_API_KEY=...（不入库，key 可不带引号）
 ├── .gitignore
 └── README.md               # 本文件
 ```
 
 ## 运行
+
+### 隔离验证（不需要 key，离线跑）
 
 ```bash
 # 环境（示例，按你自己实际情况；openai 包所在环境均可）
@@ -192,6 +196,22 @@ python test/test_context.py
 python test/test_memory.py
 python test/test_subagent.py
 ```
+
+### 接真实 DeepSeek API
+
+1. 在 [DeepSeek 开放平台](https://platform.deepseek.com/) 创建 API key，填入 `.env`：
+   ```
+   DEEPSEEK_API_KEY=sk-xxxx
+   ```
+   （key 可不带引号——`load_env_file()` 会自动剥离引号和 BOM，两种写法都行）
+2. 跑交互式真实测试：
+   ```bash
+   conda activate langgraph
+   $env:PYTHONIOENCODING='utf-8'
+   python examples/run_real.py
+   ```
+
+> 安全提醒：`approval_policy="auto"` 下 agent 会真执行 `run_shell`/`write_file`，建议先在临时目录里试。
 
 ## 依赖
 
@@ -225,11 +245,20 @@ python test/test_subagent.py
 - 补上被忽略的关键一环：`memory_text()` 注入 system——模块 5 蒸馏了 memory 但 ask 从未读它（白蒸馏），修复后每轮 system 带 `## Working Memory`。
 - 收获：**压缩是"视图"操作不是"销毁"**（磁盘 session 永不丢）；depth 只在内存是已知短板（from_session 恢复后重置为 0，DSH 持久化到 meta）。
 
+### Day 5
+- **接入真实 DeepSeek API**：新增 `DeepSeekModelClient`——`complete(messages, tools)` 返回与 FakeModelClient **同构**的 dict，`MiniAgent.ask()` **零改动**从假数据切到真实 API。设计要点：openai 延迟导入（隔离环境没装也不崩）、API 失败返回 None 而非抛异常（ask 有兜底）、key 从 `.env`/环境变量读。
+- 踩了 3 个真实环境的坑：
+  ① `.env` 里 key 被**单引号包裹**（`'sk-xxx'`）→ 原样发给 API → 401。写了 `load_env_file()` 自动剥引号 + 剥 BOM（Windows 记事本/Set-Content 会写 UTF-8 BOM，让首行 key 名变成 `\ufeffDEEPSEEK_API_KEY` 匹配不上）。
+  ② **GBK 编码崩溃**：`_run_shell`/`_run_git` 的 `subprocess.run` 没指定 encoding，Windows 默认 GBK，输出含中文/UTF-8 字节就 `UnicodeDecodeError` 崩在线程里。修复：两处都加 `encoding="utf-8", errors="replace"`。
+  ③ **max steps reached**：工具结果崩了 → agent 拿不到反馈 → 反复试工具耗尽预算。加了一条行为规则"能直接回答就别调工具"，闲聊型问题不再被过度工具化。
+- 收获：**"client 接口同构"是接真实 API 的关键抽象**——只要 mock 和真实实现返回相同 dict 结构，整个 agent 主循环无需改动即可切换；真实环境的坑（编码/引号/BOM）只有真跑一次才会暴露，mock 测试测不到。
+
 ---
 
 ## 后续计划
 
-- [ ] 接真实 DeepSeek API（把 `FakeModelClient` 换成 OpenAI SDK 调用，跑一个真实任务）
+- [x] 接真实 DeepSeek API（`DeepSeekModelClient` 已实现，真实任务跑通）
+- [ ] 修 `note_tool` 小瑕疵：`list_files` 的目录路径不该记进 `memory.files`（应只记 read/write/patch 的真实文件）
 - [ ] depth 持久化优化（把 depth 写进 session meta，resume 不越权——DSH 做法）
 - [ ] `compress_messages` 的 `summarize` 换成真实 LLM（当前是 clip 降级）
 - [ ] 字符数计量升级为 token 计量（`tiktoken`/DeepSeek tokenizer）
