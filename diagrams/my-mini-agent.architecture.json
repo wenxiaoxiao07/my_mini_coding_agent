@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "my_mini_agent 结构",
+    "quality_profile": "showcase",
+    "viewBox": [1120, 720],
+    "views": [
+      { "id": "core-loop", "label": "核心循环", "focus": ["user", "mini", "api"], "note": "ask() 主循环：拼 messages → 调 API → 处理 tool_calls → 配对回填 → 循环" },
+      { "id": "modules", "label": "六大模块", "focus": ["ws", "msgs", "tools", "compress", "store", "child"], "note": "六模块数据契约如何支撑 MiniAgent" },
+      { "id": "memory-path", "label": "记忆与恢复", "focus": ["store", "mini", "child"], "note": "record 每次落盘、memory 摘要进 system、子代理独立 session" }
+    ]
+  },
+  "components": [
+    { "id": "user", "type": "external", "label": "用户", "sublabel": "CLI / 开发者", "pos": [40, 310], "size": [110, 76] },
+    { "id": "mini", "type": "backend", "label": "MiniAgent 编排", "sublabel": "ask() · approve() · tool_delegate() · from_session()", "pos": [350, 300], "size": [250, 120], "tag": "模块6 综合核心" },
+    { "id": "api", "type": "external", "label": "DeepSeek API", "sublabel": "function calling · tools= 参数", "pos": [920, 315], "size": [170, 90], "tag": "真实后端" },
+    { "id": "ws", "type": "backend", "label": "模块1 WorkspaceContext", "sublabel": "git / 文档快照采集", "pos": [40, 50], "size": [190, 76], "tag": "启动期采集" },
+    { "id": "msgs", "type": "backend", "label": "模块2 消息构造与校验", "sublabel": "build_messages · validate_messages", "pos": [330, 50], "size": [250, 76], "tag": "四种角色" },
+    { "id": "compress", "type": "backend", "label": "模块4 上下文压缩", "sublabel": "compress_messages · 轮边界切点", "pos": [700, 50], "size": [190, 76], "tag": "保配对" },
+    { "id": "tools", "type": "backend", "label": "模块3 工具管线", "sublabel": "build_tools · run_tool", "pos": [40, 560], "size": [190, 90], "tag": "校验→授权→执行" },
+    { "id": "fs", "type": "external", "label": "工作区文件 / git", "sublabel": "工具的目标", "pos": [310, 570], "size": [130, 80] },
+    { "id": "store", "type": "database", "label": "模块5 SessionStore", "sublabel": "record · note_tool · from_session", "pos": [560, 560], "size": [230, 90], "tag": "Memory 蒸馏" },
+    { "id": "child", "type": "backend", "label": "子代理 delegate", "sublabel": "独立 session · 只读 · depth 防递归", "pos": [880, 560], "size": [200, 90], "tag": "有界助手" }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "my_mini_agent.py（单文件逻辑模块）", "wraps": ["mini", "ws", "msgs", "compress", "tools", "store", "child"] }
+  ],
+  "connections": [
+    { "id": "user-to-mini", "from": "user", "to": "mini", "label": "user_message" },
+    { "id": "mini-to-api", "from": "mini", "to": "api", "label": "messages + tools= 请求", "variant": "emphasis", "fromSide": "right", "toSide": "left", "labelAt": [700, 434] },
+    { "id": "api-to-mini", "from": "api", "to": "mini", "label": "tool_calls / 最终答复", "fromSide": "left", "toSide": "right", "labelAt": [700, 296] },
+    { "id": "ws-to-mini", "from": "ws", "to": "mini", "label": "workspace.text() → system", "variant": "dashed", "fromSide": "bottom", "toSide": "top" },
+    { "id": "msgs-to-mini", "from": "msgs", "to": "mini", "label": "消息构造与配对校验", "fromSide": "bottom", "toSide": "top" },
+    { "id": "mini-to-compress", "from": "mini", "to": "compress", "label": "超长历史 → 压缩", "variant": "dashed", "fromSide": "top", "toSide": "bottom" },
+    { "id": "mini-to-tools", "from": "mini", "to": "tools", "label": "run_tool(name, args)", "fromSide": "bottom", "toSide": "top" },
+    { "id": "tools-to-fs", "from": "tools", "to": "fs", "label": "文件读写 / shell", "fromSide": "right", "toSide": "left", "labelAt": [254, 664] },
+    { "id": "mini-to-store", "from": "mini", "to": "store", "label": "record / note_tool（落盘）", "fromSide": "bottom", "toSide": "top" },
+    { "id": "store-to-mini", "from": "store", "to": "mini", "label": "memory 摘要 / from_session", "fromSide": "top", "toSide": "bottom" },
+    { "id": "mini-to-child", "from": "mini", "to": "child", "label": "tool_delegate 递归委派", "fromSide": "bottom", "toSide": "top" },
+    { "id": "child-to-store", "from": "child", "to": "store", "label": "独立 session", "variant": "dashed", "fromSide": "left", "toSide": "right" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "核心循环", "items": ["ask()：拼 messages → 调 API → 处理 tool_calls → 配对回填 → 循环", "双预算 tool_steps / attempts 防模型摆烂"] },
+    { "dot": "emerald", "title": "数据契约", "items": ["四角色 messages + tool_call_id 配对铁律", "validate_messages 结构保险栓", "session { id, messages[], memory{task,files,notes} }"] },
+    { "dot": "violet", "title": "模块支撑", "items": ["模块1 快照→system｜模块2 构造/校验｜模块3 工具管线", "模块4 轮边界压缩｜模块5 落盘+LRU 蒸馏｜模块6 有界子代理"] },
+    { "dot": "amber", "title": "当前状态", "items": ["六模块测试套件全绿（FakeModelClient 离线验证）", "下一步：接真实 DeepSeek API · depth 持久化优化"] }
+  ]
+}
