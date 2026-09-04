@@ -540,11 +540,15 @@ def remember(bucket: list, item: str, max_len: int) -> None:
 
 def note_tool(session: dict, name: str, args: dict, result: str) -> None:
     """从工具调用提炼两条记忆（memory 只存摘要，原文留在 messages 里）：
-    1) files：path 类工具(read_file/write_file/patch_file/list_files) 碰过的文件，
+    1) files：本会话真正"读写过"的文件——只记 read_file/write_file/patch_file 的 path。
+       不记 list_files：它只是浏览目录，参数 path 是 '.' 之类的坐标，不是文件；
+       目录内容已经通过 result → messages/notes 给模型看过了，不必占用 files 槽位。
+       files 的语义是"我改过/读过哪些文件"（模型可能接着动它们），
+       而不是"项目里有哪些文件"（数据/配置文件模型多半不需要接触，不记）。
        remember(..., max_len=8)
     2) notes：结果一句话摘要 clip(result, 220)，remember(..., max_len=5)
     调用方(MiniAgent)在 run_tool 返回后调用。"""
-    if name in ("read_file", "write_file", "patch_file", "list_files"):
+    if name in ("read_file", "write_file", "patch_file"):
         path = str(args.get("path", ""))
         if path:
             remember(session["memory"]["files"], path, 8)

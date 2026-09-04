@@ -31,12 +31,12 @@ print("== 3. note_tool 提炼记忆 ==")
 note_tool(loaded, "read_file", {"path": "a.py"}, "1: hello\n2: world")
 note_tool(loaded, "write_file", {"path": "b.py"}, "wrote b.py (10 chars)")
 note_tool(loaded, "list_files", {"path": "."}, "[F] a.py\n[F] b.py")
-print("   files:", loaded["memory"]["files"])
-print("   notes:", loaded["memory"]["notes"])
+print("   files:", loaded["memory"]["files"], "（期望 ['a.py','b.py']——list_files 不记 files）")
+print("   notes:", loaded["memory"]["notes"], "（list_files 的结果进 notes）")
 
 print("== 4. remember 去重（a.py 已在 → 移到末尾，不重复）==")
 remember(loaded["memory"]["files"], "a.py", 8)
-print("   去重后 files:", loaded["memory"]["files"])
+print("   去重后 files:", loaded["memory"]["files"], "（期望 ['b.py', 'a.py']）")
 
 print("== 5. notes 超长截断（保留最近 5 条）==")
 for i in range(8):
