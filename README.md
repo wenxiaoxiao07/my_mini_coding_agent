@@ -5,6 +5,8 @@
 
 > 这份 README 同时是给未来自己的学习记录，也是给同样在学 Agent 开发的同学的一份参考。等项目成型后会正式开源，希望能帮到更多人。
 
+**License: MIT** · 纯学习项目，欢迎 Fork / PR / 提 Issue 一起改进。
+
 ---
 
 ## 为什么有这个项目
@@ -176,6 +178,7 @@ my_mini_agent/
 ├── diagrams/               # 结构图（archify）
 ├── .env                    # DEEPSEEK_API_KEY=...（不入库，key 可不带引号）
 ├── .gitignore
+├── LICENSE                 # MIT License
 └── README.md               # 本文件
 ```
 
@@ -253,21 +256,39 @@ python test/test_subagent.py
   ③ **max steps reached**：工具结果崩了 → agent 拿不到反馈 → 反复试工具耗尽预算。加了一条行为规则"能直接回答就别调工具"，闲聊型问题不再被过度工具化。
 - 收获：**"client 接口同构"是接真实 API 的关键抽象**——只要 mock 和真实实现返回相同 dict 结构，整个 agent 主循环无需改动即可切换；真实环境的坑（编码/引号/BOM）只有真跑一次才会暴露，mock 测试测不到。
 
+### Day 6
+- **depth 持久化优化**：session 加 `meta.depth`，`from_session` 恢复时读回——恢复的若是曾经的子/孙 agent 仍保持原深度，不会"重置为顶层"重新获得 delegate 权限（防越权，对齐 DSH 的 `delegationDepth`）。验证：depth=2 的孙存档恢复后 delegate 不可见 ✅。
+- **澄清概念**：多轮会话 ≠ from_session。进程内多轮是 `while` 循环连续 `ask()`（内存 session 累积）；`from_session` 是跨进程恢复。"Working Memory 跨轮注入"是**每一轮 `ask()` 都把当前累积的 task/files/notes 拼进 system 消息**（代码 `:804-807`），与 session 新旧无关。
+- **`note_tool` 语义修正**：files 只记真正读写过的文件（read/write/patch），`list_files` 的目录坐标（`.`）不再污染 files——目录内容本来就在 result→notes 里。
+- **开源准备**：补 MIT LICENSE + 已知限制章节（如实列出字符数近似/摘要降级/auto 授权等简化点）。
+
+---
+
+## 已知限制（如实说明，欢迎 PR）
+
+这是一个**学习驱动**的项目，功能完整但刻意保持简单。当前已知的简化点：
+
+1. **字符数近似，非 token 计量**——`compress_messages` 的预算用字符数估算，中英混合/代码密集时会偏离真实 token 数。DSH 用真实 token 计量。
+2. **压缩摘要用 clip 降级**——`compress_messages` 的 `summarize` 参数默认是文本截断，未接真实 LLM 做语义摘要（接口已留好，注入即可）。
+3. **`approval_policy="auto"` 自动放行危险操作**——真实使用建议加人工确认或限制工作区。
+4. **单文件结构**——六模块都在 `my_mini_agent.py`，利于学习对照；工程化（拆包、类型标注、文档字符串）留待后续。
+5. **`run_shell` 用 `shell=True`**——简单但对命令注入不设防；只应在可信工作区使用。
+
 ---
 
 ## 后续计划
 
 - [x] 接真实 DeepSeek API（`DeepSeekModelClient` 已实现，真实任务跑通）
-- [ ] 修 `note_tool` 小瑕疵：`list_files` 的目录路径不该记进 `memory.files`（应只记 read/write/patch 的真实文件）
-- [ ] depth 持久化优化（把 depth 写进 session meta，resume 不越权——DSH 做法）
+- [x] 修 `note_tool` 小瑕疵：`list_files` 的目录路径不再记进 `memory.files`（只记 read/write/patch 的真实文件）
+- [x] depth 持久化优化（depth 写入 session meta，`from_session` 恢复不越权——DSH 做法）
 - [ ] `compress_messages` 的 `summarize` 换成真实 LLM（当前是 clip 降级）
 - [ ] 字符数计量升级为 token 计量（`tiktoken`/DeepSeek tokenizer）
 - [ ] 补 pytest 测试套件（当前是脚本式验证，pytest 可做断言回归）
-- [ ] 正式开源（补 LICENSE、完善文档、加示例、填源项目链接）
+- [ ] 正式发布（填源项目真实链接、写 CHANGELOG、发首个 release）
 
 ---
 
 ## 致谢
 
-- [mini-coding-agent](https://github.com/) —— 本项目的学习原型，简洁到适合逐模块精读。
+- [mini-coding-agent](https://github.com/) —— 本项目的学习原型，简洁到适合逐模块精读。（*待填：源项目真实仓库地址*）
 - DeepSeek —— 提供低成本高质量的 API 后端。

@@ -465,8 +465,11 @@ def run_tool(name, args, registry, root=None, recent_calls=None, approve=None) -
 #     ],
 #     "memory": {                   # 从 messages 蒸馏的轻量摘要
 #       "task": str,                # 首个 user 消息（只设一次）
-#       "files": [str],             # 碰过的文件路径，保留最近 8 个
+#       "files": [str],             # 读写过的文件路径（不含 list 的目录坐标），保留最近 8 个
 #       "notes": [str],             # 工具结果一句话摘要，保留最近 5 条
+#     },
+#     "meta": {                     # 安全关键状态持久化位（resume 时读回，防越权）
+#       "depth": int,               # 委派深度——from_session 恢复后保持原深度，不重置为顶层
 #     },
 #   }
 
@@ -511,13 +514,16 @@ class SessionStore:
 
 def new_session(workspace_root: str) -> dict:
     """新建 session 结构。id 用 uuid4 的 hex 前 12 位，created_at 用 now()。
-    这是唯一的"造新会话"的地方；save 永远不干这事。"""
+    这是唯一的"造新会话"的地方；save 永远不干这事。
+    meta: 安全关键状态的持久化位（如 delegation depth）——resume 时从中读回，
+    避免"恢复的父/子 agent 以为自己是顶层"的越权（DSH 的 delegationDepth 做法）。"""
     return {
         "id": uuid.uuid4().hex[:12],
         "created_at": now(),
         "workspace_root": workspace_root,
         "messages": [],
         "memory": {"task": "", "files": [], "notes": []},
+        "meta": {"depth": 0},
     }
 
 
@@ -761,6 +767,8 @@ class MiniAgent:
 
         # 新建独立 session（模块5）——每个 agent 实例（含子代理）都有自己的一份
         self.session = new_session(str(self.root))
+        # 把 depth 持久化进 session meta——resume 时读回，权限边界不随进程重启丢失
+        self.session["meta"]["depth"] = depth
         # 工具注册表（模块3）
         self.tools = build_tools(self.root)
         # delegate 工具：只在还有委派余量时注册（depth < max_depth）——
@@ -872,7 +880,12 @@ class MiniAgent:
 
     @classmethod
     def from_session(cls, model_client, workspace, session_store, session_id, **kwargs):
-        """从存档恢复 agent（模块5持久化的意义）。注意 depth 会重置为 0（模块6优化点）。"""
+        """从存档恢复 agent（模块5持久化的意义）。
+        depth 从 session meta 读回——恢复的若是曾经的子/孙 agent，仍保持原深度，
+        不会因进程重启"重置为顶层"而重新获得 delegate 权限（防越权，DSH 做法）。"""
+        loaded = session_store.load(session_id)
+        # meta 里的 depth 是持久化的真相；kwargs 里若传了 depth 则被它覆盖
+        kwargs["depth"] = loaded.get("meta", {}).get("depth", 0)
         agent = cls(model_client, workspace, session_store, **kwargs)
-        agent.session = session_store.load(session_id)
+        agent.session = loaded
         return agent

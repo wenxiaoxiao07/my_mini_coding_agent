@@ -26,6 +26,7 @@ print("== 2. 模拟进程重启：从磁盘读回 ==")
 loaded = store.load(session["id"])
 print("   恢复 messages 数:", len(loaded["messages"]), "（期望 2）")
 print("   memory:", loaded["memory"])
+print("   meta.depth 存在:", "meta" in loaded and "depth" in loaded["meta"])
 
 print("== 3. note_tool 提炼记忆 ==")
 note_tool(loaded, "read_file", {"path": "a.py"}, "1: hello\n2: world")
