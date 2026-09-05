@@ -668,8 +668,9 @@ class FakeModelClient:
     def __init__(self, outputs):
         self.outputs = list(outputs)
 
-    def complete(self, messages, tools=None):
-        """签名与真实 client 一致（messages + tools）。
+    def complete(self, messages, tools=None, on_delta=None):
+        """签名与真实 client 一致（messages + tools + on_delta）。
+        fake 无流式：on_delta 忽略（隔离测试不依赖逐字输出）。
         真实 API 由 OpenAI SDK 调用；这里直接从队列弹出预排的响应。"""
         if not self.outputs:
             raise RuntimeError("fake model ran out of outputs")
@@ -704,9 +705,11 @@ class DeepSeekModelClient:
         self.max_new_tokens = max_new_tokens
         self._client = OpenAI(api_key=self.api_key, base_url=base_url)
 
-    def complete(self, messages, tools=None) -> dict | None:
+    def complete(self, messages, tools=None, on_delta=None) -> dict | None:
         """调 DeepSeek chat.completions，把 SDK 响应转成同构 dict。
-        API 失败返回 None（ask() 会兜底为 error 消息），不抛异常打断主循环。"""
+        API 失败返回 None（ask() 会兜底为 error 消息），不抛异常打断主循环。
+        on_delta: 可选回调 on_delta(text片段)——模型生成 content 时实时回调，
+        用于流式输出；tool_calls 轮没有 content（无增量），正常累积返回。"""
         kwargs = {
             "model": self.model,
             "messages": messages,
@@ -716,6 +719,10 @@ class DeepSeekModelClient:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         try:
+            if on_delta is not None:
+                kwargs["stream"] = True
+                response = self._client.chat.completions.create(**kwargs)
+                return self._collect_stream(response, on_delta)
             response = self._client.chat.completions.create(**kwargs)
         except Exception as exc:
             print(f"[DeepSeekModelClient] API 调用失败: {type(exc).__name__}: {exc}")
@@ -734,6 +741,54 @@ class DeepSeekModelClient:
                 }
                 for call in msg.tool_calls
             ]
+        return result
+
+    def _collect_stream(self, stream, on_delta) -> dict | None:
+        """把流式响应收集成同构 dict（与流式关闭时返回结构一致）。
+        content：逐 chunk 累积，同时实时回调 on_delta（流式输出的关键）。
+        tool_calls：DeepSeek 流式下 arguments 是分片到达的，必须累积拼装，
+        且流式轮 content 为 None（工具轮没有要显示的文本）。"""
+        content_parts = []
+        tool_call_builders = {}   # index -> {"id","name","arguments"}
+
+        def _flush_tool_calls():
+            if not tool_call_builders:
+                return []
+            return [
+                {
+                    "id": builder["id"],
+                    "type": "function",
+                    "function": {"name": builder["name"], "arguments": builder["arguments"]},
+                }
+                for _, builder in sorted(tool_call_builders.items())
+            ]
+
+        try:
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if getattr(delta, "content", None):
+                    content_parts.append(delta.content)
+                    on_delta(delta.content)
+                for tc in getattr(delta, "tool_calls", None) or []:
+                    idx = tc.index
+                    builder = tool_call_builders.setdefault(
+                        idx, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if tc.id:
+                        builder["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        builder["name"] += tc.function.name
+                    if tc.function and tc.function.arguments:
+                        builder["arguments"] += tc.function.arguments
+        except Exception as exc:
+            print(f"[DeepSeekModelClient] 流式读取失败: {type(exc).__name__}: {exc}")
+            return None
+        result = {"content": "".join(content_parts) or None}
+        tool_calls = _flush_tool_calls()
+        if tool_calls:
+            result["tool_calls"] = tool_calls
         return result
 
 
@@ -797,8 +852,11 @@ class MiniAgent:
         return True                                  # auto：自动放行
 
     # ---------- 主循环（function calling 心脏） ----------
-    def ask(self, user_message) -> str:
+    def ask(self, user_message, on_delta=None, on_tool=None) -> str:
         """一轮用户请求的主循环。
+        on_delta: 可选回调 on_delta(text片段)——模型生成最终答复文本时实时回调（流式输出）。
+        on_tool:  可选回调 on_tool(name, args)——工具执行前回调（进度可见）。
+        两者默认 None 时不回调，行为与无流式完全一致（隔离测试零改动）。
         数据流: record(user) → 循环{ complete → 有tool_calls则逐个run_tool+record → 无则返回 }"""
         if not self.session["memory"]["task"]:
             self.session["memory"]["task"] = clip(user_message, 300)
@@ -817,7 +875,9 @@ class MiniAgent:
                 {"role": "system", "content": system_content},
             ] + self.session["messages"]
 
-            response = self.model_client.complete(messages, to_api_tools(self.tools))
+            response = self.model_client.complete(
+                messages, to_api_tools(self.tools), on_delta=on_delta
+            )
             if response is None:
                 return "error: model returned empty response"
 
@@ -840,6 +900,8 @@ class MiniAgent:
                     args = json.loads(call["function"]["arguments"] or "{}")
                 except json.JSONDecodeError:
                     args = {}
+                if on_tool is not None:
+                    on_tool(name, args)
                 result = run_tool(name, args, self.tools, root=self.root,
                                   recent_calls=self.recent_calls, approve=self.approve)
                 self.recent_calls.append((name, args))     # 防重复记录

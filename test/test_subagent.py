@@ -48,9 +48,31 @@ print("== 3. depth 满 → delegate 不可见（不能派孙）==")
 print("   depth=1 子agent 能看到 delegate 吗:", "delegate" in child.tools)
 print("   depth=0 父agent 能看到 delegate 吗:", "delegate" in parent.tools)
 
+print("== 3.5 流式回调：带 on_tool/on_delta 的 ask ==")
+outputs3 = [
+    {"content": None, "tool_calls": [{
+        "id": "call_x", "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path": "README.md"}'},
+    }]},
+    {"content": "流式答复测试"},
+]
+events = []
+stream_agent = MiniAgent(FakeModelClient(outputs3), ws, session_store=store, approval_policy="auto")
+answer = stream_agent.ask(
+    "读一下 README",
+    on_delta=lambda t: events.append(("delta", t)),
+    on_tool=lambda n, a: events.append(("tool", n)),
+)
+print("   tool 事件:", [e for e in events if e[0] == "tool"])
+print("   delta 事件数:", len([e for e in events if e[0] == "delta"]), "（fake 无流式→0 属预期）")
+print("   回答:", answer)
+assert any(e[0] == "tool" and e[1] == "read_file" for e in events), "应有工具进度回调"
+assert answer == "流式答复测试", "ask 返回完整答复"
+
 print("== 4. resume 恢复 ==")
 agent2 = MiniAgent.from_session(FakeModelClient([]), ws, store, parent.session["id"], approval_policy="auto")
 print("   恢复后 messages 数:", len(agent2.session["messages"]), "| task:", agent2.session["memory"]["task"])
+print("   meta.depth:", agent2.session["meta"]["depth"])
 
 shutil.rmtree(ws_root, ignore_errors=True)
 shutil.rmtree(store_root, ignore_errors=True)

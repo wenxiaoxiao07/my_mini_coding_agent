@@ -64,6 +64,8 @@
   → ③ tool_delegate: 递归构造只读子 agent（独立 session），有界执行子任务
 ```
 
+**流式输出**：`ask(user_message, on_delta=..., on_tool=...)` —— `on_delta` 在模型生成答复时逐 chunk 实时回调（`DeepSeekModelClient` 内部 `stream=True`），`on_tool` 在工具执行前回调进度。完整状态照存（record 不变），增量只是投影给 UI；默认 None 行为与无流式一致。
+
 **给模型的上下文是三层**：稳定槽位（Working Memory: task/files/notes）+ 流动历史（messages 数组，超长由 `compress_messages` 摘要）+ 当前指令（本轮 user）。
 
 ---
@@ -261,6 +263,11 @@ python test/test_subagent.py
 - **澄清概念**：多轮会话 ≠ from_session。进程内多轮是 `while` 循环连续 `ask()`（内存 session 累积）；`from_session` 是跨进程恢复。"Working Memory 跨轮注入"是**每一轮 `ask()` 都把当前累积的 task/files/notes 拼进 system 消息**（代码 `:804-807`），与 session 新旧无关。
 - **`note_tool` 语义修正**：files 只记真正读写过的文件（read/write/patch），`list_files` 的目录坐标（`.`）不再污染 files——目录内容本来就在 result→notes 里。
 - **开源准备**：补 MIT LICENSE + 已知限制章节（如实列出字符数近似/摘要降级/auto 授权等简化点）。
+
+### Day 7
+- **流式输出**：`ask(user_message, on_delta=..., on_tool=...)` 加两个可选回调——`on_delta` 模型生成答复时逐 chunk 实时回调（DeepSeek `stream=True`），`on_tool` 工具执行前回调进度。**设计要点：完整状态照存（record 不变），增量只是投影给 UI**（DSH 事件溯源思维）。默认 None 时行为与旧版完全一致（隔离测试零改动）；子代理内部静默（不打扰用户，延续"子不污染父"）。
+- **实现细节**：真实 client 的流式轮若返回 tool_calls，arguments 是**分片到达**的，必须累积拼装（`_collect_stream`）；工具轮 content 为 None 无增量，正常返回 dict。
+- 收获：**"旁路回调"让 UI 体验与核心逻辑解耦**——agent 主循环不知道也不关心输出是不是流式的；fake 无流式（on_delta 不触发），真实流式只有真调 API 才能验证。
 
 ---
 
