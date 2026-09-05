@@ -1,11 +1,23 @@
 # my_mini_agent
 
-一个正在学习中的迷你编码 Agent，基于 **DeepSeek API + function calling** 重新实现。
-本项目是 [mini-coding-agent](https://github.com/) 的学习重写版——不是抄源码，而是按模块隔离、逐个吃透数据格式与流转后，自己动手写出来的实现。
+一个基于 **DeepSeek API + function calling** 的迷你编码 Agent，六大模块（工作区感知 / 消息构造 / 工具调用 / 上下文压缩 / 记忆持久化 / 有界子代理）全部实现并整合为一个可运行、可对话的智能体。
+本项目是 [mini-coding-agent](https://github.com/rasbt/mini-coding-agent) 的学习重写版——不是抄源码，而是按模块隔离、逐个吃透数据格式与流转后，自己动手写出来的实现。
 
-> 这份 README 同时是给未来自己的学习记录，也是给同样在学 Agent 开发的同学的一份参考。等项目成型后会正式开源，希望能帮到更多人。
+> 这份 README 既是一份完整的使用文档，也是作者的学习记录，希望同样在学 Agent 开发的同学能从中获得参考。
 
-**License: MIT** · 纯学习项目，欢迎 Fork / PR / 提 Issue 一起改进。
+
+---
+
+## 功能特性
+
+- **完整的 function calling 主循环**——`MiniAgent.ask()` 统一处理消息拼接、工具调用、配对回填、双预算防摆烂
+- **流式输出**——`on_delta` 逐字实时回显最终答复，`on_tool` 实时显示工具调用进度，体验不再是"干等"
+- **六种内置工具**——`list_files` / `read_file` / `write_file` / `patch_file` / `run_shell` / `delegate`，带路径穿越防护与授权策略
+- **会话级记忆**——每轮自动落盘（崩溃可恢复），`memory{task, files, notes}` 蒸馏摘要跨轮注入 system
+- **上下文压缩**——超长历史按"轮边界"摘要，绝不切断 tool 配对（`validate_messages` 保险栓）
+- **有界子代理**——委派只读子 agent 调研子任务，深度持久化防 resume 越权
+- **双运行模式**——`FakeModelClient` 离线验证（零成本）+ `DeepSeekModelClient` 接真实 API
+- **六套独立验证**——每个模块一个测试脚本，覆盖正常路径与异常路径
 
 ---
 
@@ -27,18 +39,16 @@
 
 ---
 
-## 六大模块路线图（全部闭环 ✅）
+## 六大模块（按实现顺序）
 
-按实现顺序（依赖关系）排序：
-
-| 顺序 | 模块 | 解决什么 | 主要产出 | 状态 |
-|------|------|----------|----------|------|
-| 1 | 工作环境提取 | 启动期采集 git/文档快照 | `WorkspaceContext` | ✅ 完成 |
-| 2 | 消息构造与校验 | 钉死 messages 四种角色 + 配对铁律 | `build_messages` / `validate_messages` | ✅ 完成 |
-| 3 | 工具调用管线 | 校验→防重复→授权→执行→clip | `build_tools` / `to_api_tools` / `run_tool` | ✅ 完成 |
-| 5 | 记忆持久化 | session 落盘 + 崩溃恢复 + 蒸馏摘要 | `SessionStore` / `record` / `note_tool` / `remember` | ✅ 完成 |
-| 4 | 上下文压缩 | messages 膨胀后压缩（保配对） | `_round_boundaries` / `compress_messages` | ✅ 完成 |
-| 6 | 子代理与整合 | 有界子代理 + 主循环接线 | `MiniAgent.ask()` / `tool_delegate` / `from_session` | ✅ 完成 |
+| 顺序 | 模块 | 解决什么 | 主要产出 |
+|------|------|----------|----------|
+| 1 | 工作环境提取 | 启动期采集 git/文档快照 | `WorkspaceContext` |
+| 2 | 消息构造与校验 | 钉死 messages 四种角色 + 配对铁律 | `build_messages` / `validate_messages` |
+| 3 | 工具调用管线 | 校验→防重复→授权→执行→clip | `build_tools` / `to_api_tools` / `run_tool` |
+| 5 | 记忆持久化 | session 落盘 + 崩溃恢复 + 蒸馏摘要 | `SessionStore` / `record` / `note_tool` / `remember` |
+| 4 | 上下文压缩 | messages 膨胀后压缩（保配对） | `_round_boundaries` / `compress_messages` |
+| 6 | 子代理与整合 | 有界子代理 + 主循环接线 | `MiniAgent.ask()` / `tool_delegate` / `from_session` |
 
 > 注：模块 5 排在模块 4 之前实现，因为压缩的对象是已持久化的历史——先有持久化再压缩更顺。
 
@@ -70,7 +80,7 @@
 
 ---
 
-## 已掌握的数据契约（学习记录）
+## 数据契约与关键设计
 
 ### 模块 1：WorkspaceContext
 
@@ -180,7 +190,6 @@ my_mini_agent/
 ├── diagrams/               # 结构图（archify）
 ├── .env                    # DEEPSEEK_API_KEY=...（不入库，key 可不带引号）
 ├── .gitignore
-├── LICENSE                 # MIT License
 └── README.md               # 本文件
 ```
 
@@ -226,19 +235,19 @@ python test/test_subagent.py
 
 ---
 
-## 学习日志
+## 开发日志
+
+这段按天记录每个模块从设计到踩坑的过程——既是作者的学习笔记，也方便读者理解"为什么这么设计"。
 
 ### Day 1
 - 完成模块 1（`WorkspaceContext`），跑通 git/非 git 两类目录。
-- 复盘修了两个 bug：① `subprocess.run` 误传非法 `cmd=` 参数导致所有 git 调用静默失败（最危险：不报错但数据全假）；② `clip()` 误用模块常量判断而非形参 `limit`。
-- 收获：git 采集的"兜底"不仅是命令失败要兜底，**自己写错了也要能被测试发现**——测试不能只看"跑没跑通"，要看"数据是不是真的采到了"。
+- 修复bug：① `subprocess.run` 误传非法 `cmd=` 参数导致所有 git 调用静默失败（最危险：不报错但数据全假）；② `clip()` 误用模块常量判断而非形参 `limit`。
 
 ### Day 2
 - 确认后端走 **DeepSeek API + function calling**（而非文本协议）。省掉 parse/retry 整层，但把心智模型从"一坨 prompt 文本"换成"messages 数组"。
 - 完成模块 2 骨架：`build_prefix_prompt`（删格式规则/示例段）+ `build_messages` + 四种角色数据格式注释。
 
 ### Day 3
-- 修复模块 1 遗留 bug：`openai` 未装导致 import 失败（模块 3 不需要它，移除 import）。
 - 完成模块 3 工具管线，修复 4 个关键 bug：`name["run"]` 应为 `registry[name]["run"]`（字符串不能下标）；unknown 判空错误；`validate_tool` 契约自相矛盾（docstring 说返回字符串、实现却 raise）；参数硬编码 + 幽灵工具 `search`。改为 spec 驱动 + `_safe_path` 路径穿越防护。
 - 收获：**"名字 → 查注册表 → 拿 spec → 调 run"** 是工具调用的中间层；错误以字符串返回（错误是反馈不是终点）。
 
@@ -248,7 +257,7 @@ python test/test_subagent.py
 - 完成模块 5 记忆持久化。自己尝试 `save()` 时犯了 4 个错：在 save 里**新建 session**（职责混淆）、f-string 漏 `f` 前缀、`open` 漏 `"w"` 模式、键名 `history` 应为 `messages`。
 - 完成模块 6 子代理 + `MiniAgent.ask()` 整合：四道有界闸（注册期隐藏 → 运行时检查 → 纵深防御权限 → 小步数+独立 session）。
 - 补上被忽略的关键一环：`memory_text()` 注入 system——模块 5 蒸馏了 memory 但 ask 从未读它（白蒸馏），修复后每轮 system 带 `## Working Memory`。
-- 收获：**压缩是"视图"操作不是"销毁"**（磁盘 session 永不丢）；depth 只在内存是已知短板（from_session 恢复后重置为 0，DSH 持久化到 meta）。
+- 收获：**压缩是"视图"操作不是"销毁"**（磁盘 session 永不丢）；depth 当时只在内存（from_session 恢复后重置为 0），这一隐患在 Day 6 通过 session meta 持久化修复。
 
 ### Day 5
 - **接入真实 DeepSeek API**：新增 `DeepSeekModelClient`——`complete(messages, tools)` 返回与 FakeModelClient **同构**的 dict，`MiniAgent.ask()` **零改动**从假数据切到真实 API。设计要点：openai 延迟导入（隔离环境没装也不崩）、API 失败返回 None 而非抛异常（ask 有兜底）、key 从 `.env`/环境变量读。
@@ -262,7 +271,6 @@ python test/test_subagent.py
 - **depth 持久化优化**：session 加 `meta.depth`，`from_session` 恢复时读回——恢复的若是曾经的子/孙 agent 仍保持原深度，不会"重置为顶层"重新获得 delegate 权限（防越权，对齐 DSH 的 `delegationDepth`）。验证：depth=2 的孙存档恢复后 delegate 不可见 ✅。
 - **澄清概念**：多轮会话 ≠ from_session。进程内多轮是 `while` 循环连续 `ask()`（内存 session 累积）；`from_session` 是跨进程恢复。"Working Memory 跨轮注入"是**每一轮 `ask()` 都把当前累积的 task/files/notes 拼进 system 消息**（代码 `:804-807`），与 session 新旧无关。
 - **`note_tool` 语义修正**：files 只记真正读写过的文件（read/write/patch），`list_files` 的目录坐标（`.`）不再污染 files——目录内容本来就在 result→notes 里。
-- **开源准备**：补 MIT LICENSE + 已知限制章节（如实列出字符数近似/摘要降级/auto 授权等简化点）。
 
 ### Day 7
 - **流式输出**：`ask(user_message, on_delta=..., on_tool=...)` 加两个可选回调——`on_delta` 模型生成答复时逐 chunk 实时回调（DeepSeek `stream=True`），`on_tool` 工具执行前回调进度。**设计要点：完整状态照存（record 不变），增量只是投影给 UI**（DSH 事件溯源思维）。默认 None 时行为与旧版完全一致（隔离测试零改动）；子代理内部静默（不打扰用户，延续"子不污染父"）。
@@ -271,31 +279,19 @@ python test/test_subagent.py
 
 ---
 
-## 已知限制（如实说明，欢迎 PR）
+## 设计说明与使用注意
 
-这是一个**学习驱动**的项目，功能完整但刻意保持简单。当前已知的简化点：
+本项目以**学习清晰度为优先**，在可读性与工程化之间做了取舍，使用前请知悉：
 
-1. **字符数近似，非 token 计量**——`compress_messages` 的预算用字符数估算，中英混合/代码密集时会偏离真实 token 数。DSH 用真实 token 计量。
-2. **压缩摘要用 clip 降级**——`compress_messages` 的 `summarize` 参数默认是文本截断，未接真实 LLM 做语义摘要（接口已留好，注入即可）。
-3. **`approval_policy="auto"` 自动放行危险操作**——真实使用建议加人工确认或限制工作区。
-4. **单文件结构**——六模块都在 `my_mini_agent.py`，利于学习对照；工程化（拆包、类型标注、文档字符串）留待后续。
-5. **`run_shell` 用 `shell=True`**——简单但对命令注入不设防；只应在可信工作区使用。
-
----
-
-## 后续计划
-
-- [x] 接真实 DeepSeek API（`DeepSeekModelClient` 已实现，真实任务跑通）
-- [x] 修 `note_tool` 小瑕疵：`list_files` 的目录路径不再记进 `memory.files`（只记 read/write/patch 的真实文件）
-- [x] depth 持久化优化（depth 写入 session meta，`from_session` 恢复不越权——DSH 做法）
-- [ ] `compress_messages` 的 `summarize` 换成真实 LLM（当前是 clip 降级）
-- [ ] 字符数计量升级为 token 计量（`tiktoken`/DeepSeek tokenizer）
-- [ ] 补 pytest 测试套件（当前是脚本式验证，pytest 可做断言回归）
-- [ ] 正式发布（填源项目真实链接、写 CHANGELOG、发首个 release）
+1. **字符数近似预算**——`compress_messages` 用字符数估算上下文大小，中英混合/代码密集时会偏离真实 token 数；如需精确控制可替换 `_message_len` 为 token 计量。
+2. **压缩摘要默认截断**——`compress_messages` 的 `summarize` 参数默认是文本截断；想用语义摘要时，把该参数替换为真实 LLM 调用即可（接口已预留）。
+3. **`approval_policy="auto"` 自动放行危险操作**——`write_file` / `run_shell` 会直接执行；生产使用建议加人工确认或限定工作区。
+4. **单文件结构**——六模块都在 `my_mini_agent.py`，便于对照阅读，未拆包。
+5. **`run_shell` 使用 `shell=True`**——不对命令注入设防，仅应在可信工作区内运行。
 
 ---
 
 ## 致谢
 
-- [mini-coding-agent](https://github.com/) —— 本项目的学习原型，简洁到适合逐模块精读。（*待填：源项目真实仓库地址*）
+- [mini-coding-agent](https://github.com/rasbt/mini-coding-agent) —— 本项目的学习原型，简洁到适合逐模块精读。
 - DeepSeek —— 提供低成本高质量的 API 后端。
